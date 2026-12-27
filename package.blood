@@ -1,6 +1,0 @@
-Package {
-    name: "recurrence"
-    version: "0.1.0"
-    entry: "recurrence.cli.main"
-    toolchain: "0.0.24"
-}
