@@ -1,0 +1,51 @@
+namespace recurrence
+
+test "day numbers round-trip and weekdays are right" {
+    // 1970-01-01 was a Thursday, 2026-01-06 a Tuesday, 2000-02-29 a Tuesday.
+    assert weekday(1970, 1, 1) == 3
+    assert weekday(2026, 1, 6) == 1
+    assert weekday(2000, 2, 29) == 1
+    assert weekday(1, 1, 1) == 0
+    let n = day_number(2024, 2, 29)
+    let d = date_of_day_number(n)
+    assert d.year == 2024 && d.month == 2 && d.day == 29
+    assert date_of_day_number(n + 1).month == 3
+    assert day_number(2025, 1, 1) - day_number(2024, 1, 1) == 366
+    let e = date_of_day_number(day_number(9999, 12, 31))
+    assert e.year == 9999 && e.month == 12 && e.day == 31
+}
+
+test "leap years follow the Gregorian rule" {
+    assert is_leap_year(2024)
+    assert is_leap_year(2000)
+    assert !is_leap_year(1900)
+    assert !is_leap_year(2026)
+    assert days_in_month(2024, 2) == 29
+    assert days_in_month(2026, 2) == 28
+    assert days_in_month(2026, 4) == 30
+    assert day_of_year(2024, 12, 31) == 366
+}
+
+test "parses dates and date-times in both spellings" {
+    let a = parse_date_time("2026-01-06", "start")?
+    assert !a.value.has_time && a.value.format() == "2026-01-06"
+    let b = parse_date_time("20260106T093000", "start")?
+    assert b.value.has_time && !b.utc && b.value.format() == "2026-01-06T09:30:00"
+    let c = parse_date_time("2027-03-01T00:00:00Z", "until")?
+    assert c.utc && c.value.format_basic() == "20270301T000000"
+    let d = parse_date_time("2026-01-06T09:30", "start")?
+    assert d.value.minute == 30 && d.value.second == 0
+}
+
+test "rejects impossible dates" {
+    let bad: Vec<str> = ["2026-02-29", "2026-13-01", "2026-1-6", "20260106T250000", "hello", "", "2026-01-06Z", "0000-01-01"]
+    for s in bad {
+        let ok = try {
+            parse_date_time(s, "start")?
+            true
+        } catch {
+            Error { .. } => false
+        }
+        assert !ok
+    }
+}

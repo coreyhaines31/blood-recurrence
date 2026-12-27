@@ -1,0 +1,289 @@
+/// Calendar math for local (floating) dates and times in the proleptic Gregorian calendar.
+namespace recurrence
+
+/// The earliest year the library accepts.
+pub const MIN_YEAR: i64 = 1
+
+/// The latest year the library accepts. Expansion stops after this year.
+pub const MAX_YEAR: i64 = 9999
+
+/// A local date or date-time with no time zone, as RFC 5545 calls "floating" time.
+@derive(Copy, Eq)
+pub struct DateTime {
+    pub year: i64
+    pub month: i64
+    pub day: i64
+    pub hour: i64 = 0
+    pub minute: i64 = 0
+    pub second: i64 = 0
+    /// False for a DATE value (no time of day), true for a DATE-TIME value.
+    pub has_time: bool = true
+}
+
+/// What went wrong, so callers can react without reading the message.
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    /// The rule, date, or option is malformed or breaks an RFC 5545 rule.
+    Invalid
+    /// The input is valid RFC 5545 (or a known extension) that v1 does not implement.
+    Unsupported
+    /// Nothing bounds the rule: no COUNT, no UNTIL, no maximum count and no end date.
+    MissingLimit
+    /// The expansion would return more than `MAX_OCCURRENCES` values.
+    TooMany
+    /// The expansion scanned more periods than its scan limit allows.
+    ScanLimit
+}
+
+/// The one failure type of this library.
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+}
+
+/// The lowercase name of an error kind, as the CLI prints it.
+pub fn ErrorKind.name(k: ErrorKind) -> str {
+    match k {
+        .Invalid => "invalid"
+        .Unsupported => "unsupported"
+        .MissingLimit => "missing_limit"
+        .TooMany => "too_many"
+        .ScanLimit => "scan_limit"
+    }
+}
+
+priv fn invalid(message: str) -> Error {
+    Error { kind: .Invalid, message: message.clone() }
+}
+
+/// True when `year` has a February 29.
+pub fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The number of days in `month` (1 to 12) of `year`.
+pub fn days_in_month(year: i64, month: i64) -> i64 {
+    if month == 2 {
+        if is_leap_year(year) { 29 } else { 28 }
+    } else if month == 4 || month == 6 || month == 9 || month == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+/// 365, or 366 in a leap year.
+pub fn days_in_year(year: i64) -> i64 {
+    if is_leap_year(year) { 366 } else { 365 }
+}
+
+/// A day number that grows by one each day: 0 is 0000-03-01, so every supported date is positive.
+pub fn day_number(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let era = y / 400
+    let yoe = y - era * 400
+    let mp = if month > 2 { month - 3 } else { month + 9 }
+    let doy = (153 * mp + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe
+}
+
+/// The date of a day number from `day_number`, with no time of day.
+pub fn date_of_day_number(n: i64) -> DateTime {
+    let era = n / 146097
+    let doe = n - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let day = doy - (153 * mp + 2) / 5 + 1
+    let month = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year = if month <= 2 { yoe + era * 400 + 1 } else { yoe + era * 400 }
+    DateTime { year, month, day, has_time: false }
+}
+
+/// The weekday of a day number: 0 is Monday and 6 is Sunday.
+pub fn weekday_of_day_number(n: i64) -> i64 {
+    (n + 2) % 7
+}
+
+/// The weekday of a date: 0 is Monday and 6 is Sunday.
+pub fn weekday(year: i64, month: i64, day: i64) -> i64 {
+    weekday_of_day_number(day_number(year, month, day))
+}
+
+/// The day of the year, 1 for January 1.
+pub fn day_of_year(year: i64, month: i64, day: i64) -> i64 {
+    day_number(year, month, day) - day_number(year, 1, 1) + 1
+}
+
+/// The day number of this value's date.
+pub fn DateTime.days(d: DateTime) -> i64 {
+    day_number(d.year, d.month, d.day)
+}
+
+/// A number that orders values by date and time: seconds since 0000-03-01 00:00:00.
+pub fn DateTime.key(d: DateTime) -> i64 {
+    d.days() * 86400 + d.hour * 3600 + d.minute * 60 + d.second
+}
+
+/// The value at `key` seconds (see `DateTime.key`), as a date-time.
+pub fn DateTime.from_key(key: i64) -> DateTime {
+    let date = date_of_day_number(key / 86400)
+    let s = key % 86400
+    DateTime { hour: s / 3600, minute: (s % 3600) / 60, second: s % 60, has_time: true, ..date }
+}
+
+/// The weekday of this value: 0 is Monday and 6 is Sunday.
+pub fn DateTime.weekday(d: DateTime) -> i64 {
+    weekday_of_day_number(d.days())
+}
+
+priv fn push_padded(mut s: str, v: i64, width: u64) {
+    let digits = "$v"
+    let n = digits.len()
+    loop (i: u64 = n) {
+        if i >= width { break }
+        s.push("0")
+        continue(i + 1)
+    }
+    s.push(digits)
+}
+
+/// ISO 8601 extended text: `2026-01-06` for a date, `2026-01-06T09:30:00` for a date-time.
+pub fn DateTime.format(d: DateTime) -> str {
+    let s = ""
+    push_padded(mut s, d.year, 4)
+    s.push("-")
+    push_padded(mut s, d.month, 2)
+    s.push("-")
+    push_padded(mut s, d.day, 2)
+    if d.has_time {
+        s.push("T")
+        push_padded(mut s, d.hour, 2)
+        s.push(":")
+        push_padded(mut s, d.minute, 2)
+        s.push(":")
+        push_padded(mut s, d.second, 2)
+    }
+    s
+}
+
+/// RFC 5545 basic text: `20260106` for a date, `20260106T093000` for a date-time.
+pub fn DateTime.format_basic(d: DateTime) -> str {
+    let s = ""
+    push_padded(mut s, d.year, 4)
+    push_padded(mut s, d.month, 2)
+    push_padded(mut s, d.day, 2)
+    if d.has_time {
+        s.push("T")
+        push_padded(mut s, d.hour, 2)
+        push_padded(mut s, d.minute, 2)
+        push_padded(mut s, d.second, 2)
+    }
+    s
+}
+
+priv fn digits_at(s: str, from: u64, count: u64, what: str) -> i64 fails { Error } {
+    if from + count > s.len() {
+        fail invalid("$what: \"$s\" is too short")
+    }
+    let v: i64 = 0
+    for i in from..(from + count) {
+        let c = s.byte(i)
+        if c < '0' || c > '9' {
+            fail invalid("$what: \"$s\" has a non-digit where a digit belongs")
+        }
+        v = v * 10 + (c - '0').to_i64()
+    }
+    v
+}
+
+/// Checks that the fields of `d` name a real date and time in a supported year.
+pub fn DateTime.validate(d: DateTime, what: str) fails { Error } {
+    if d.year < MIN_YEAR || d.year > MAX_YEAR {
+        fail invalid("$what: year ${d.year} is outside $MIN_YEAR to $MAX_YEAR")
+    }
+    if d.month < 1 || d.month > 12 {
+        fail invalid("$what: month ${d.month} is not 1 to 12")
+    }
+    if d.day < 1 || d.day > days_in_month(d.year, d.month) {
+        fail invalid("$what: ${d.format()} is not a real date (day ${d.day} of a ${days_in_month(d.year, d.month)}-day month)")
+    }
+    if d.hour < 0 || d.hour > 23 {
+        fail invalid("$what: hour ${d.hour} is not 0 to 23")
+    }
+    if d.minute < 0 || d.minute > 59 {
+        fail invalid("$what: minute ${d.minute} is not 0 to 59")
+    }
+    if d.second == 60 {
+        fail Error { kind: .Unsupported, message: "$what: leap seconds (second 60) are not supported" }
+    }
+    if d.second < 0 || d.second > 59 {
+        fail invalid("$what: second ${d.second} is not 0 to 59")
+    }
+}
+
+/// The result of `parse_date_time`: the value and whether it ended in `Z` (UTC).
+@derive(Copy)
+pub struct Parsed {
+    pub value: DateTime
+    pub utc: bool
+}
+
+/// Parses `2026-01-06`, `20260106`, `2026-01-06T09:30:00`, `2026-01-06T09:30`, or
+/// `20260106T093000`, with an optional trailing `Z`. A lowercase `t` or `z` also works.
+pub fn parse_date_time(text: str, what: str) -> Parsed fails { Error } {
+    let s = std.text.ascii_upper_str(text.trim())
+    if s.is_empty() {
+        fail invalid("$what: empty date")
+    }
+    let utc = s.ends_with("Z")
+    let body: str = if utc { s[0..(s.len() - 1)].clone() } else { s.clone() }
+    let date_part = body.clone()
+    let time_part = ""
+    let has_time = false
+    if (try body.find("T")).ok() is .Some(t) {
+        date_part = body[0..t].clone()
+        time_part = body[(t + 1)..].clone()
+        has_time = true
+    }
+    let year: i64 = 0
+    let month: i64 = 0
+    let day: i64 = 0
+    if date_part.len() == 10 && date_part.byte(4) == '-' && date_part.byte(7) == '-' {
+        year = digits_at(date_part, 0, 4, what)?
+        month = digits_at(date_part, 5, 2, what)?
+        day = digits_at(date_part, 8, 2, what)?
+    } else if date_part.len() == 8 {
+        year = digits_at(date_part, 0, 4, what)?
+        month = digits_at(date_part, 4, 2, what)?
+        day = digits_at(date_part, 6, 2, what)?
+    } else {
+        fail invalid("$what: \"$text\" is not a date like 2026-01-06 or 20260106")
+    }
+    let hour: i64 = 0
+    let minute: i64 = 0
+    let second: i64 = 0
+    if has_time {
+        let n = time_part.len()
+        if n == 8 && time_part.byte(2) == ':' && time_part.byte(5) == ':' {
+            hour = digits_at(time_part, 0, 2, what)?
+            minute = digits_at(time_part, 3, 2, what)?
+            second = digits_at(time_part, 6, 2, what)?
+        } else if n == 5 && time_part.byte(2) == ':' {
+            hour = digits_at(time_part, 0, 2, what)?
+            minute = digits_at(time_part, 3, 2, what)?
+        } else if n == 6 {
+            hour = digits_at(time_part, 0, 2, what)?
+            minute = digits_at(time_part, 2, 2, what)?
+            second = digits_at(time_part, 4, 2, what)?
+        } else {
+            fail invalid("$what: \"$text\" has a time that is not like 09:30:00 or 093000")
+        }
+    } else if utc {
+        fail invalid("$what: \"$text\" has a Z but no time")
+    }
+    let value = DateTime { year, month, day, hour, minute, second, has_time }
+    value.validate(what)?
+    Parsed { value, utc }
+}
