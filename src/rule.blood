@@ -1,0 +1,367 @@
+/// Parsing and printing RFC 5545 RRULE values.
+namespace recurrence
+
+/// How often the rule repeats (the FREQ part).
+@derive(Copy, Eq)
+pub enum Freq {
+    Secondly
+    Minutely
+    Hourly
+    Daily
+    Weekly
+    Monthly
+    Yearly
+}
+
+/// The RFC 5545 spelling, such as `WEEKLY`.
+pub fn Freq.name(f: Freq) -> str {
+    match f {
+        .Secondly => "SECONDLY"
+        .Minutely => "MINUTELY"
+        .Hourly => "HOURLY"
+        .Daily => "DAILY"
+        .Weekly => "WEEKLY"
+        .Monthly => "MONTHLY"
+        .Yearly => "YEARLY"
+    }
+}
+
+/// 0 for SECONDLY up to 6 for YEARLY, so a larger rank is a longer period.
+pub fn Freq.rank(f: Freq) -> i64 {
+    match f {
+        .Secondly => 0
+        .Minutely => 1
+        .Hourly => 2
+        .Daily => 3
+        .Weekly => 4
+        .Monthly => 5
+        .Yearly => 6
+    }
+}
+
+/// One BYDAY entry: a weekday (0 is Monday) and an optional ordinal such as 2 in `2TU`
+/// or -1 in `-1FR`. An ordinal of 0 means every such weekday.
+@derive(Copy, Eq)
+pub struct WeekdayNum {
+    pub ordinal: i64 = 0
+    pub weekday: i64
+}
+
+/// The two-letter RFC 5545 weekday codes, Monday first.
+pub const WEEKDAY_CODES: [str; 7] = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"]
+
+/// A parsed recurrence rule. Every list is sorted and has no duplicates.
+pub struct Rule {
+    pub freq: Freq
+    pub interval: i64 = 1
+    pub count: Option<i64> = .None
+    pub until: Option<DateTime> = .None
+    /// True when UNTIL was written with a trailing `Z`. v1 compares it as local time.
+    pub until_utc: bool = false
+    pub by_second: Vec<i64> = []
+    pub by_minute: Vec<i64> = []
+    pub by_hour: Vec<i64> = []
+    pub by_day: Vec<WeekdayNum> = []
+    pub by_month_day: Vec<i64> = []
+    pub by_year_day: Vec<i64> = []
+    pub by_week_no: Vec<i64> = []
+    pub by_month: Vec<i64> = []
+    pub by_set_pos: Vec<i64> = []
+    /// The week start (WKST), 0 for Monday (the default) to 6 for Sunday.
+    pub wkst: i64 = 0
+}
+
+priv fn unsupported(message: str) -> Error {
+    Error { kind: .Unsupported, message: message.clone() }
+}
+
+priv fn int_of(text: str, part: str) -> i64 fails { Error } {
+    if text.is_empty() {
+        fail invalid("$part: empty number")
+    }
+    let neg = false
+    let i: u64 = 0
+    let first = text.byte(0)
+    if first == '+' || first == '-' {
+        neg = first == '-'
+        i = 1
+    }
+    if i == text.len() {
+        fail invalid("$part: \"$text\" is not a number")
+    }
+    let v: i64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        if c < '0' || c > '9' {
+            fail invalid("$part: \"$text\" is not a number")
+        }
+        if v > 100_000_000 {
+            fail invalid("$part: $text is too large")
+        }
+        v = v * 10 + (c - '0').to_i64()
+        i += 1
+    }
+    if neg { 0 - v } else { v }
+}
+
+priv fn sort_unique(mut v: Vec<i64>) {
+    v.sort()
+    let out: Vec<i64> = []
+    for x in v {
+        if out.is_empty() || out[out.len() - 1] != x {
+            out.push(x)
+        }
+    }
+    v = out
+}
+
+/// Parses a comma list of integers, each in `lo..=hi` and, when `nonzero`, not 0.
+priv fn int_list(text: str, part: str, lo: i64, hi: i64, nonzero: bool) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    for item in text.split(",") {
+        let v = int_of(item.trim(), part)?
+        if v < lo || v > hi || (nonzero && v == 0) {
+            if nonzero {
+                fail invalid("$part: $v is out of range (1 to $hi or -$hi to -1)")
+            }
+            fail invalid("$part: $v is out of range ($lo to $hi)")
+        }
+        out.push(v)
+    }
+    sort_unique(mut out)
+    out
+}
+
+priv fn weekday_code(text: str, part: str) -> i64 fails { Error } {
+    for i in 0..7 {
+        if WEEKDAY_CODES[i] == text {
+            return i.to_i64()
+        }
+    }
+    fail invalid("$part: \"$text\" is not a weekday (MO, TU, WE, TH, FR, SA or SU)")
+}
+
+priv fn by_day_list(text: str) -> Vec<WeekdayNum> fails { Error } {
+    let out: Vec<WeekdayNum> = []
+    for raw in text.split(",") {
+        let item = raw.trim()
+        if item.len() < 2 {
+            fail invalid("BYDAY: \"$item\" is not a weekday like TU, 2TU or -1FR")
+        }
+        let code = item[(item.len() - 2)..].clone()
+        let weekday = weekday_code(code, "BYDAY")?
+        let ordinal: i64 = 0
+        if item.len() > 2 {
+            let num = item[0..(item.len() - 2)].clone()
+            ordinal = int_of(num, "BYDAY")?
+            if ordinal == 0 || ordinal < -53 || ordinal > 53 {
+                fail invalid("BYDAY: ordinal $ordinal in \"$item\" must be 1 to 53 or -53 to -1")
+            }
+        }
+        let wn = WeekdayNum { ordinal, weekday }
+        if !out.contains(wn) {
+            out.push(wn)
+        }
+    }
+    out.sort_by { a, b => (a.weekday * 200 + a.ordinal).cmp(b.weekday * 200 + b.ordinal) }
+    out
+}
+
+priv fn freq_of(text: str) -> Freq fails { Error } {
+    if text == "SECONDLY" { return .Secondly }
+    if text == "MINUTELY" { return .Minutely }
+    if text == "HOURLY" { return .Hourly }
+    if text == "DAILY" { return .Daily }
+    if text == "WEEKLY" { return .Weekly }
+    if text == "MONTHLY" { return .Monthly }
+    if text == "YEARLY" { return .Yearly }
+    fail invalid("FREQ: \"$text\" is not SECONDLY, MINUTELY, HOURLY, DAILY, WEEKLY, MONTHLY or YEARLY")
+}
+
+/// Parses an RRULE value such as `FREQ=MONTHLY;BYDAY=-1FR`, with or without a leading
+/// `RRULE:`. Part names and values are case-insensitive. Unknown parts, repeated parts,
+/// out-of-range values and combinations RFC 5545 forbids fail with `ErrorKind.Invalid`;
+/// known parts that v1 does not implement fail with `ErrorKind.Unsupported`.
+pub fn parse(text: str) -> Rule fails { Error } {
+    let s = std.text.ascii_upper_str(text.trim())
+    if s.starts_with("RRULE:") {
+        s = s[6..].clone()
+    }
+    if s.ends_with(";") {
+        s = s[0..(s.len() - 1)].clone()
+    }
+    if s.is_empty() {
+        fail invalid("empty rule: expected something like FREQ=WEEKLY;BYDAY=TU")
+    }
+    let seen: Vec<str> = []
+    let freq: Option<Freq> = .None
+    let rule = Rule { freq: .Daily }
+    for part in s.split(";") {
+        let eq = (try part.find("=")).ok() ?? std.u64.MAX
+        if eq == std.u64.MAX {
+            fail invalid("\"$part\" is not NAME=VALUE")
+        }
+        let name = part[0..eq].trim()
+        let value = part[(eq + 1)..].trim()
+        if name.is_empty() {
+            fail invalid("\"$part\" has no part name")
+        }
+        if seen.contains(name) {
+            fail invalid("$name appears more than once")
+        }
+        seen.push(name.clone())
+        if value.is_empty() {
+            fail invalid("$name has an empty value")
+        }
+        if name == "FREQ" {
+            freq = .Some(freq_of(value)?)
+        } else if name == "INTERVAL" {
+            let v = int_of(value, "INTERVAL")?
+            if v < 1 {
+                fail invalid("INTERVAL must be 1 or more, not $v")
+            }
+            rule.interval = v
+        } else if name == "COUNT" {
+            let v = int_of(value, "COUNT")?
+            if v < 1 {
+                fail invalid("COUNT must be 1 or more, not $v")
+            }
+            rule.count = .Some(v)
+        } else if name == "UNTIL" {
+            let p = parse_date_time(value, "UNTIL")?
+            rule.until = .Some(p.value)
+            rule.until_utc = p.utc
+        } else if name == "BYSECOND" {
+            let v = int_list(value, "BYSECOND", 0, 60, false)?
+            if v.contains(60) {
+                fail unsupported("BYSECOND=60 (a leap second) is not supported")
+            }
+            rule.by_second = v
+        } else if name == "BYMINUTE" {
+            rule.by_minute = int_list(value, "BYMINUTE", 0, 59, false)?
+        } else if name == "BYHOUR" {
+            rule.by_hour = int_list(value, "BYHOUR", 0, 23, false)?
+        } else if name == "BYDAY" {
+            rule.by_day = by_day_list(value)?
+        } else if name == "BYMONTHDAY" {
+            rule.by_month_day = int_list(value, "BYMONTHDAY", -31, 31, true)?
+        } else if name == "BYYEARDAY" {
+            rule.by_year_day = int_list(value, "BYYEARDAY", -366, 366, true)?
+        } else if name == "BYWEEKNO" {
+            rule.by_week_no = int_list(value, "BYWEEKNO", -53, 53, true)?
+        } else if name == "BYMONTH" {
+            if value.ends_with("L") {
+                fail unsupported("BYMONTH leap months (RFC 7529) are not supported")
+            }
+            rule.by_month = int_list(value, "BYMONTH", 1, 12, false)?
+        } else if name == "BYSETPOS" {
+            rule.by_set_pos = int_list(value, "BYSETPOS", -366, 366, true)?
+        } else if name == "WKST" {
+            rule.wkst = weekday_code(value, "WKST")?
+        } else if name == "RSCALE" || name == "SKIP" {
+            fail unsupported("$name (RFC 7529 non-Gregorian calendars) is not supported")
+        } else if name == "BYEASTER" {
+            fail unsupported("BYEASTER is a non-standard extension and is not supported")
+        } else if name.starts_with("X-") {
+            fail unsupported("experimental part $name is not supported")
+        } else {
+            fail invalid("unknown rule part $name")
+        }
+    }
+    let .Some(f) = freq else {
+        fail invalid("FREQ is required")
+    }
+    rule.freq = f
+    validate(rule)?
+    rule
+}
+
+/// Checks the combinations RFC 5545 forbids.
+priv fn validate(rule: Rule) fails { Error } {
+    let f = rule.freq
+    if rule.count.is_some() && rule.until.is_some() {
+        fail invalid("COUNT and UNTIL cannot both be given")
+    }
+    if !rule.by_week_no.is_empty() && f != .Yearly {
+        fail invalid("BYWEEKNO is only allowed with FREQ=YEARLY")
+    }
+    if !rule.by_year_day.is_empty() && (f == .Daily || f == .Weekly || f == .Monthly) {
+        fail invalid("BYYEARDAY is not allowed with FREQ=${f.name()}")
+    }
+    if !rule.by_month_day.is_empty() && f == .Weekly {
+        fail invalid("BYMONTHDAY is not allowed with FREQ=WEEKLY")
+    }
+    let has_ordinal = false
+    for d in rule.by_day {
+        if d.ordinal != 0 {
+            has_ordinal = true
+        }
+    }
+    if has_ordinal && f != .Monthly && f != .Yearly {
+        fail invalid("BYDAY with an ordinal (such as 2TU) is only allowed with FREQ=MONTHLY or FREQ=YEARLY")
+    }
+    if has_ordinal && f == .Yearly && !rule.by_week_no.is_empty() {
+        fail invalid("BYDAY with an ordinal cannot be combined with BYWEEKNO")
+    }
+    if !rule.by_set_pos.is_empty() {
+        let other = !rule.by_second.is_empty() || !rule.by_minute.is_empty() || !rule.by_hour.is_empty() || !rule.by_day.is_empty() || !rule.by_month_day.is_empty() || !rule.by_year_day.is_empty() || !rule.by_week_no.is_empty() || !rule.by_month.is_empty()
+        if !other {
+            fail invalid("BYSETPOS needs another BYxxx part to select from")
+        }
+    }
+}
+
+priv fn push_list(mut s: str, name: str, v: Vec<i64>) {
+    if v.is_empty() {
+        return
+    }
+    s.push(";$name=")
+    for i in 0..v.len() {
+        if i > 0 {
+            s.push(",")
+        }
+        s.push("${v[i]}")
+    }
+}
+
+/// The rule in canonical RFC 5545 form, without the `RRULE:` prefix.
+pub fn Rule.format(rule: Rule) -> str {
+    let s = "FREQ=${rule.freq.name()}"
+    if rule.until is .Some(u) {
+        s.push(";UNTIL=${u.format_basic()}")
+        if rule.until_utc {
+            s.push("Z")
+        }
+    }
+    if rule.count is .Some(c) {
+        s.push(";COUNT=$c")
+    }
+    if rule.interval != 1 {
+        s.push(";INTERVAL=${rule.interval}")
+    }
+    push_list(mut s, "BYMONTH", rule.by_month)
+    push_list(mut s, "BYWEEKNO", rule.by_week_no)
+    push_list(mut s, "BYYEARDAY", rule.by_year_day)
+    push_list(mut s, "BYMONTHDAY", rule.by_month_day)
+    if !rule.by_day.is_empty() {
+        s.push(";BYDAY=")
+        for i in 0..rule.by_day.len() {
+            let d = rule.by_day[i]
+            if i > 0 {
+                s.push(",")
+            }
+            if d.ordinal != 0 {
+                s.push("${d.ordinal}")
+            }
+            s.push(WEEKDAY_CODES[d.weekday.to_u64()])
+        }
+    }
+    push_list(mut s, "BYHOUR", rule.by_hour)
+    push_list(mut s, "BYMINUTE", rule.by_minute)
+    push_list(mut s, "BYSECOND", rule.by_second)
+    push_list(mut s, "BYSETPOS", rule.by_set_pos)
+    if rule.wkst != 0 {
+        s.push(";WKST=${WEEKDAY_CODES[rule.wkst.to_u64()]}")
+    }
+    s
+}
