@@ -1,0 +1,78 @@
+namespace recurrence
+
+priv fn parse_kind(text: str) -> Option<ErrorKind> {
+    try {
+        parse(text)?
+        Option<ErrorKind>.None
+    } catch {
+        Error { kind, .. } => .Some(kind)
+    }
+}
+
+test "parses every second Tuesday with or without the RRULE prefix" {
+    let a = parse("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU")?
+    assert a.freq == .Weekly && a.interval == 2
+    assert a.by_day.len() == 1 && a.by_day[0].weekday == 1 && a.by_day[0].ordinal == 0
+    let b = parse("RRULE:freq=weekly;interval=2;byday=tu")?
+    assert b.format() == "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU"
+}
+
+test "parses ordinals, negative month days, and UNTIL" {
+    let a = parse("FREQ=MONTHLY;BYDAY=-1FR")?
+    assert a.by_day[0].ordinal == -1 && a.by_day[0].weekday == 4
+    let b = parse("FREQ=YEARLY;BYMONTH=11;BYDAY=4TH")?
+    assert b.by_month[0] == 11 && b.by_day[0].ordinal == 4 && b.by_day[0].weekday == 3
+    let c = parse("FREQ=WEEKLY;UNTIL=20270301T000000Z")?
+    let .Some(u) = c.until else { return }
+    assert c.until_utc && u.year == 2027 && u.month == 3 && u.has_time
+    assert c.format() == "FREQ=WEEKLY;UNTIL=20270301T000000Z"
+    let d = parse("FREQ=MONTHLY;BYMONTHDAY=-1,1,15,1;WKST=SU")?
+    assert d.by_month_day.len() == 3 && d.by_month_day[0] == -1 && d.wkst == 6
+    assert d.format() == "FREQ=MONTHLY;BYMONTHDAY=-1,1,15;WKST=SU"
+}
+
+test "rejects invalid rules" {
+    let bad: Vec<str> = [
+        "",
+        "INTERVAL=2",
+        "FREQ=FORTNIGHTLY",
+        "FREQ=DAILY;INTERVAL=0",
+        "FREQ=DAILY;COUNT=0",
+        "FREQ=DAILY;COUNT=ten",
+        "FREQ=DAILY;COUNT=3;UNTIL=20270101",
+        "FREQ=DAILY;FREQ=WEEKLY",
+        "FREQ=WEEKLY;BYDAY=XX",
+        "FREQ=WEEKLY;BYDAY=2TU",
+        "FREQ=MONTHLY;BYDAY=0TU",
+        "FREQ=MONTHLY;BYMONTHDAY=32",
+        "FREQ=MONTHLY;BYMONTHDAY=0",
+        "FREQ=YEARLY;BYMONTH=13",
+        "FREQ=DAILY;BYHOUR=24",
+        "FREQ=MONTHLY;BYWEEKNO=1",
+        "FREQ=WEEKLY;BYMONTHDAY=1",
+        "FREQ=MONTHLY;BYYEARDAY=1",
+        "FREQ=YEARLY;BYWEEKNO=1;BYDAY=1MO",
+        "FREQ=DAILY;BYSETPOS=1",
+        "FREQ=DAILY;UNTIL=20270230",
+        "FREQ=DAILY;BOGUS=1",
+        "FREQ=DAILY;INTERVAL",
+        "FREQ=DAILY;WKST=XY",
+    ]
+    for r in bad {
+        assert parse_kind(r) == .Some(ErrorKind.Invalid)
+    }
+}
+
+test "rejects unsupported parts clearly instead of ignoring them" {
+    let bad: Vec<str> = [
+        "RSCALE=HEBREW;FREQ=YEARLY",
+        "FREQ=MONTHLY;SKIP=FORWARD",
+        "FREQ=YEARLY;BYEASTER=0",
+        "FREQ=DAILY;X-NAME=1",
+        "FREQ=MINUTELY;BYSECOND=60",
+        "FREQ=YEARLY;BYMONTH=5L",
+    ]
+    for r in bad {
+        assert parse_kind(r) == .Some(ErrorKind.Unsupported)
+    }
+}

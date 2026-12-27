@@ -1,0 +1,267 @@
+/// The `recur` command: list the occurrences of an RRULE from the command line.
+namespace recurrence_cli
+
+/// The version `recur --version` prints.
+pub const VERSION: str = "0.1.0"
+
+/// The text `recur --help` prints.
+pub const USAGE: str = """
+    recur: list the dates of an iCalendar (RFC 5545) recurrence rule
+
+    Usage:
+      recur RULE --start DATE [--count N] [--until DATE] [options]
+
+    RULE is an RRULE value, with or without "RRULE:", such as
+    "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU". DATE is 2026-01-06, 20260106,
+    2026-01-06T09:30:00 or 20260106T093000, in local time (no time zones).
+
+    Options:
+      --start DATE      the first date (DTSTART); required
+      --count N         list at most N dates (1 to 100000)
+      --until DATE      list nothing after DATE (a date includes the whole day)
+      --after DATE      list only dates strictly after DATE
+      --exdate DATES    leave out these dates (EXDATE); comma list, repeatable
+      --rdate DATES     add these dates (RDATE); comma list, repeatable
+      --json            print JSON instead of one date per line
+      -h, --help        print this help
+      --version         print the version
+
+    The rule needs COUNT or UNTIL, or the command needs --count or --until,
+    so a rule cannot run forever.
+
+    Exit status: 0 on success, 2 on a bad rule, date or option.
+
+    Examples:
+      recur "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU" --start 2026-01-06 --count 5
+      recur "FREQ=MONTHLY;BYDAY=-1FR" --start 2026-01-01 --until 2026-12-31
+      recur "FREQ=YEARLY;BYMONTH=11;BYDAY=4TH" --start 2026-01-01 --count 3 --json
+    """
+
+/// What one run prints and the exit status it returns.
+pub struct Outcome {
+    pub code: u8
+    pub stdout: str
+    pub stderr: str
+}
+
+priv struct Args {
+    rule: Option<str> = .None
+    start: Option<str> = .None
+    count: Option<u64> = .None
+    until: Option<str> = .None
+    after: Option<str> = .None
+    exdates: Vec<str> = []
+    rdates: Vec<str> = []
+    json: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+priv fn usage_error(message: str) -> recurrence.Error {
+    recurrence.Error { kind: .Invalid, message: message.clone() }
+}
+
+/// Appends `s` as a JSON string, with quotes and escapes.
+priv fn push_json_str(mut out: str, s: str) {
+    out.push("\"")
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push("\\\"")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c < 32 {
+            out.push("\\u00")
+            let hex = "0123456789abcdef"
+            out.push(hex[(c / 16).to_u64()..(c / 16 + 1).to_u64()])
+            out.push(hex[(c % 16).to_u64()..(c % 16 + 1).to_u64()])
+        } else {
+            let start = i
+            if c < 128 {
+                out.push(s[start..(start + 1)])
+            } else if s.is_char_boundary(i) {
+                let end = i + 1
+                while end < s.len() && !s.is_char_boundary(end) {
+                    end += 1
+                }
+                out.push(s[start..end])
+            }
+        }
+    }
+    out.push("\"")
+}
+
+priv fn parse_args(args: Vec<str>) -> Args fails { recurrence.Error } {
+    let a = Args {}
+    let i: u64 = 0
+    while i < args.len() {
+        let arg = args[i].clone()
+        i += 1
+        let name = arg.clone()
+        let inline: Option<str> = .None
+        if arg.starts_with("--") {
+            if (try arg.find("=")).ok() is .Some(eq) {
+                name = arg[0..eq].clone()
+                inline = .Some(arg[(eq + 1)..].clone())
+            }
+        }
+        if name == "-h" || name == "--help" {
+            a.help = true
+            continue
+        }
+        if name == "--version" {
+            a.version = true
+            continue
+        }
+        if name == "--json" {
+            a.json = true
+            continue
+        }
+        let takes = name == "--start" || name == "--count" || name == "--until" || name == "--after" || name == "--exdate" || name == "--rdate"
+        if takes {
+            let value = ""
+            if inline is .Some(v) {
+                value = v
+            } else {
+                if i >= args.len() {
+                    fail usage_error("$name needs a value")
+                }
+                value = args[i].clone()
+                i += 1
+            }
+            if name == "--start" {
+                a.start = .Some(value)
+            } else if name == "--count" {
+                let n = std.num.parse_u64(value) ?? 0
+                if n == 0 {
+                    fail usage_error("--count must be a whole number of 1 or more, not \"$value\"")
+                }
+                a.count = .Some(n)
+            } else if name == "--until" {
+                a.until = .Some(value)
+            } else if name == "--after" {
+                a.after = .Some(value)
+            } else if name == "--exdate" {
+                for d in value.split(",") {
+                    a.exdates.push(d.trim())
+                }
+            } else {
+                for d in value.split(",") {
+                    a.rdates.push(d.trim())
+                }
+            }
+            continue
+        }
+        if arg.starts_with("-") && arg.len() > 1 {
+            fail usage_error("unknown option $arg")
+        }
+        if a.rule.is_some() {
+            fail usage_error("expected one RULE, but got another: \"$arg\" (quote the rule)")
+        }
+        a.rule = .Some(arg)
+    }
+    a
+}
+
+priv fn local_date(text: str, what: str) -> recurrence.DateTime fails { recurrence.Error } {
+    let p = recurrence.parse_date_time(text, what)?
+    if p.utc {
+        fail recurrence.Error { kind: .Unsupported, message: "$what: time zones (including Z) are not supported in v1; give a local date or date-time" }
+    }
+    p.value
+}
+
+priv fn list_dates(a: Args) -> str fails { recurrence.Error } {
+    let .Some(rule_text) = a.rule else {
+        fail usage_error("missing RULE, such as \"FREQ=WEEKLY;BYDAY=TU\"")
+    }
+    let .Some(start_text) = a.start else {
+        fail usage_error("missing --start DATE")
+    }
+    let rule = recurrence.parse(rule_text)?
+    let start = local_date(start_text, "--start")?
+    let opts = recurrence.Options { max: a.count }
+    if a.until is .Some(u) {
+        opts.end = .Some(local_date(u, "--until")?)
+    }
+    if a.after is .Some(t) {
+        opts.after = .Some(local_date(t, "--after")?)
+    }
+    for d in a.exdates {
+        opts.exdates.push(local_date(d, "--exdate")?)
+    }
+    for d in a.rdates {
+        opts.rdates.push(local_date(d, "--rdate")?)
+    }
+    let found = recurrence.occurrences(rule, start, opts)?
+    let out = ""
+    if a.json {
+        out.push("{\"rule\":")
+        push_json_str(mut out, rule.format())
+        out.push(",\"start\":")
+        push_json_str(mut out, start.format())
+        out.push(",\"count\":${found.len()},\"occurrences\":[")
+        for i in 0..found.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            push_json_str(mut out, found[i].format())
+        }
+        out.push("]}\n")
+    } else {
+        for d in found {
+            out.push(d.format())
+            out.push("\n")
+        }
+    }
+    out
+}
+
+/// Runs `recur` with `args` (the arguments after the program name) and returns what it
+/// prints. It does no I/O itself, so other programs and tests can call it directly.
+pub fn run(args: Vec<str>) -> Outcome {
+    let json = args.contains("--json")
+    try {
+        let a = parse_args(args)?
+        if a.help {
+            return Outcome { code: 0, stdout: USAGE.clone(), stderr: "" }
+        }
+        if a.version {
+            return Outcome { code: 0, stdout: "recur $VERSION\n", stderr: "" }
+        }
+        Outcome { code: 0, stdout: list_dates(a)?, stderr: "" }
+    } catch {
+        recurrence.Error { kind, message } => {
+            if json {
+                let out = "{\"error\":{\"kind\":"
+                push_json_str(mut out, kind.name())
+                out.push(",\"message\":")
+                push_json_str(mut out, message)
+                out.push("}}\n")
+                Outcome { code: 2, stdout: out, stderr: "" }
+            } else {
+                Outcome { code: 2, stdout: "", stderr: "recur: $message\nTry 'recur --help' for usage.\n" }
+            }
+        }
+    }
+}
+
+/// The program entry for `recur`.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let o = run(std.os.args())
+    try {
+        std.sys.Stdio.write_out(o.stdout)?
+        if !o.stderr.is_empty() {
+            std.sys.Stdio.eprintln(o.stderr.trim_end())
+        }
+        o.code
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

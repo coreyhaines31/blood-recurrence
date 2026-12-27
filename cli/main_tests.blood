@@ -1,0 +1,52 @@
+namespace recurrence_cli
+
+test "lists every second Tuesday as text" {
+    let o = run(["FREQ=WEEKLY;INTERVAL=2;BYDAY=TU", "--start", "2026-01-06", "--count", "5"])
+    assert o.code == 0
+    assert o.stdout == "2026-01-06\n2026-01-20\n2026-02-03\n2026-02-17\n2026-03-03\n"
+    assert o.stderr == ""
+}
+
+test "lists the last Friday of each month through --until as JSON" {
+    let o = run(["FREQ=MONTHLY;BYDAY=-1FR", "--start=2026-01-01", "--until", "2026-03-31", "--json"])
+    assert o.code == 0
+    assert o.stdout == "{\"rule\":\"FREQ=MONTHLY;BYDAY=-1FR\",\"start\":\"2026-01-01\",\"count\":3,\"occurrences\":[\"2026-01-30\",\"2026-02-27\",\"2026-03-27\"]}\n"
+}
+
+test "applies --exdate and --rdate" {
+    let o = run(["RRULE:FREQ=DAILY;COUNT=4", "--start", "2026-01-01", "--exdate", "2026-01-02,2026-01-03", "--rdate", "2026-01-10"])
+    assert o.code == 0
+    assert o.stdout == "2026-01-01\n2026-01-04\n2026-01-10\n"
+}
+
+test "help and version exit zero" {
+    let h = run(["--help"])
+    assert h.code == 0 && h.stdout.contains("Usage:") && h.stdout.contains("--json")
+    assert run(["-h"]).code == 0
+    assert run(["--version"]).stdout == "recur 0.1.0\n"
+}
+
+test "bad input exits 2 with a message" {
+    let missing_limit = run(["FREQ=WEEKLY", "--start", "2026-01-06"])
+    assert missing_limit.code == 2 && missing_limit.stderr.contains("COUNT or UNTIL")
+    assert run(["FREQ=WEEKLY;COUNT=2"]).code == 2
+    assert run(["--start", "2026-01-06", "--count", "2"]).code == 2
+    assert run(["FREQ=NEVER", "--start", "2026-01-06", "--count", "2"]).code == 2
+    assert run(["FREQ=DAILY", "--start", "2026-01-06", "--count", "zero"]).code == 2
+    assert run(["FREQ=DAILY", "--start", "2026-01-06", "--count"]).code == 2
+    assert run(["FREQ=DAILY", "--start", "2026-01-06", "--count", "2", "--bogus"]).code == 2
+    assert run(["FREQ=DAILY", "--start", "2026-01-06T09:00:00Z", "--count", "2"]).code == 2
+    assert run(["FREQ=DAILY", "FREQ=WEEKLY", "--start", "2026-01-06", "--count", "2"]).code == 2
+}
+
+test "errors are JSON with --json" {
+    let o = run(["FREQ=DAILY;BYEASTER=0", "--start", "2026-01-06", "--count", "2", "--json"])
+    assert o.code == 2
+    assert o.stdout == "{\"error\":{\"kind\":\"unsupported\",\"message\":\"BYEASTER is a non-standard extension and is not supported\"}}\n"
+}
+
+test "JSON strings are escaped" {
+    let out = ""
+    push_json_str(mut out, "a\"b\\c\nd\u{1}é")
+    assert out == "\"a\\\"b\\\\c\\nd\\u0001é\""
+}
