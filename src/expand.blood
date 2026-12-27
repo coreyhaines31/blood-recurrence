@@ -1,0 +1,456 @@
+/// Listing the occurrences of a rule, in order, with limits so no rule runs forever.
+namespace recurrence
+
+/// The most occurrences one call returns. A larger result fails with `ErrorKind.TooMany`.
+pub const MAX_OCCURRENCES: u64 = 100_000
+
+/// How many periods (years, months, weeks, days, hours, minutes or seconds, by FREQ) a call
+/// scans by default before it gives up with `ErrorKind.ScanLimit`.
+pub const DEFAULT_SCAN_LIMIT: u64 = 5_000_000
+
+/// What to list besides the rule itself. At least one of the rule's COUNT or UNTIL, `max`,
+/// or `end` must be set, or `occurrences` fails with `ErrorKind.MissingLimit`.
+pub struct Options {
+    /// Return at most this many occurrences (after EXDATE and RDATE are applied).
+    pub max: Option<u64> = .None
+    /// Return nothing later than this. A date with no time includes that whole day.
+    pub end: Option<DateTime> = .None
+    /// Return only occurrences strictly later than this. COUNT still counts from the start.
+    pub after: Option<DateTime> = .None
+    /// EXDATE values to remove. A date with no time removes every occurrence on that day.
+    pub exdates: Vec<DateTime> = []
+    /// RDATE values to add. Values before the start or past the limits are left out.
+    pub rdates: Vec<DateTime> = []
+    /// Fail with `ErrorKind.ScanLimit` after scanning this many periods.
+    pub scan_limit: u64 = DEFAULT_SCAN_LIMIT
+}
+
+/// The rule, filled in with the defaults RFC 5545 takes from the start.
+priv struct Plan {
+    freq: Freq
+    interval: i64
+    has_time: bool
+    months: Vec<i64>
+    weeknos: Vec<i64>
+    weekdays: Vec<i64>
+    nth: Vec<WeekdayNum>
+    nth_in_year: bool
+    monthdays: Vec<i64>
+    yeardays: Vec<i64>
+    hours: Vec<i64>
+    minutes: Vec<i64>
+    seconds: Vec<i64>
+    setpos: Vec<i64>
+    wkst: i64
+}
+
+/// `given`, or `[fallback]` when `given` is empty and the part takes its default from the start.
+priv fn given_or(given: Vec<i64>, use_default: bool, fallback: i64) -> Vec<i64> {
+    if given.is_empty() && use_default {
+        let v: Vec<i64> = [fallback]
+        return v
+    }
+    given.clone()
+}
+
+priv fn plan_of(rule: Rule, start: DateTime) -> Plan fails { Error } {
+    let rank = rule.freq.rank()
+    if !start.has_time && rank < 3 {
+        fail invalid("FREQ=${rule.freq.name()} needs a start with a time of day, such as 2026-01-06T09:00:00")
+    }
+    if !start.has_time && (!rule.by_hour.is_empty() || !rule.by_minute.is_empty() || !rule.by_second.is_empty()) {
+        fail invalid("BYHOUR, BYMINUTE and BYSECOND need a start with a time of day")
+    }
+    let months = rule.by_month.clone()
+    let monthdays = rule.by_month_day.clone()
+    let weekdays: Vec<i64> = []
+    let nth: Vec<WeekdayNum> = []
+    for d in rule.by_day {
+        if d.ordinal == 0 {
+            weekdays.push(d.weekday)
+        } else {
+            nth.push(d)
+        }
+    }
+    if rule.by_week_no.is_empty() && rule.by_year_day.is_empty() && rule.by_month_day.is_empty() && rule.by_day.is_empty() {
+        if rule.freq == .Yearly {
+            if months.is_empty() {
+                months.push(start.month)
+            }
+            monthdays.push(start.day)
+        } else if rule.freq == .Monthly {
+            monthdays.push(start.day)
+        } else if rule.freq == .Weekly {
+            weekdays.push(start.weekday())
+        }
+    }
+    let hours = given_or(rule.by_hour, rank > 2, start.hour)
+    let minutes = given_or(rule.by_minute, rank > 1, start.minute)
+    let seconds = given_or(rule.by_second, rank > 0, start.second)
+    Plan {
+        freq: rule.freq
+        interval: rule.interval
+        has_time: start.has_time
+        months
+        weeknos: rule.by_week_no.clone()
+        weekdays
+        nth
+        nth_in_year: rule.freq == .Yearly && rule.by_month.is_empty()
+        monthdays
+        yeardays: rule.by_year_day.clone()
+        hours
+        minutes
+        seconds
+        setpos: rule.by_set_pos.clone()
+        wkst: rule.wkst
+    }
+}
+
+/// The day number where week 1 of `year` starts: the first week, starting on `wkst`,
+/// with at least four days in the year.
+priv fn week_one_start(year: i64, wkst: i64) -> i64 {
+    let jan1 = day_number(year, 1, 1)
+    let wd = weekday_of_day_number(jan1)
+    let off = (7 - wd + wkst) % 7
+    if off >= 4 { jan1 + off - 7 } else { jan1 + off }
+}
+
+/// True when day `z` (in calendar year `year`) falls in one of the BYWEEKNO weeks.
+priv fn week_no_matches(p: Plan, z: i64, year: i64) -> bool {
+    let wy = year
+    if z < week_one_start(year, p.wkst) {
+        wy = year - 1
+    } else if z >= week_one_start(year + 1, p.wkst) {
+        wy = year + 1
+    }
+    let first = week_one_start(wy, p.wkst)
+    let n = (z - first) / 7 + 1
+    let total = (week_one_start(wy + 1, p.wkst) - first) / 7
+    p.weeknos.contains(n) || p.weeknos.contains(n - total - 1)
+}
+
+/// True when day `z` passes every date filter of the plan.
+priv fn day_matches(p: Plan, z: i64) -> bool {
+    let d = date_of_day_number(z)
+    if !p.months.is_empty() && !p.months.contains(d.month) {
+        return false
+    }
+    if !p.weeknos.is_empty() && !week_no_matches(p, z, d.year) {
+        return false
+    }
+    if !p.weekdays.is_empty() || !p.nth.is_empty() {
+        let wd = weekday_of_day_number(z)
+        let hit = p.weekdays.contains(wd)
+        if !hit && !p.nth.is_empty() {
+            let pos: i64 = 0
+            let neg: i64 = 0
+            if p.nth_in_year {
+                let yday = day_of_year(d.year, d.month, d.day)
+                pos = (yday - 1) / 7 + 1
+                neg = 0 - ((days_in_year(d.year) - yday) / 7 + 1)
+            } else {
+                pos = (d.day - 1) / 7 + 1
+                neg = 0 - ((days_in_month(d.year, d.month) - d.day) / 7 + 1)
+            }
+            for n in p.nth {
+                if n.weekday == wd && (n.ordinal == pos || n.ordinal == neg) {
+                    hit = true
+                }
+            }
+        }
+        if !hit {
+            return false
+        }
+    }
+    if !p.monthdays.is_empty() {
+        let dim = days_in_month(d.year, d.month)
+        if !p.monthdays.contains(d.day) && !p.monthdays.contains(d.day - dim - 1) {
+            return false
+        }
+    }
+    if !p.yeardays.is_empty() {
+        let yday = day_of_year(d.year, d.month, d.day)
+        if !p.yeardays.contains(yday) && !p.yeardays.contains(yday - days_in_year(d.year) - 1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Adds day `z` at every BYHOUR, BYMINUTE and BYSECOND time, in order.
+priv fn push_times(p: Plan, z: i64, mut out: Vec<DateTime>) {
+    let date = date_of_day_number(z)
+    for h in p.hours {
+        for mi in p.minutes {
+            for s in p.seconds {
+                out.push(DateTime { hour: h, minute: mi, second: s, has_time: p.has_time, ..date })
+            }
+        }
+    }
+}
+
+/// Keeps only the BYSETPOS positions of one period's candidates.
+priv fn select_positions(move cands: Vec<DateTime>, setpos: Vec<i64>) -> Vec<DateTime> {
+    if setpos.is_empty() {
+        return cands
+    }
+    let n = cands.len().to_i64()
+    let idx: Vec<i64> = []
+    for pos in setpos {
+        let i = if pos > 0 { pos - 1 } else { n + pos }
+        if i >= 0 && i < n {
+            idx.push(i)
+        }
+    }
+    sort_unique(mut idx)
+    let out: Vec<DateTime> = []
+    for i in idx {
+        out.push(cands[i.to_u64()])
+    }
+    out
+}
+
+/// The latest key a limit allows: the value itself, or the end of the day for a date.
+priv fn limit_key(d: DateTime) -> i64 {
+    if d.has_time { d.key() } else { d.key() + 86399 }
+}
+
+/// The rule's own occurrences from `start`, in order. `count` caps how many the rule
+/// produces (COUNT); `keep` caps how many are returned; values at or before `after_key`
+/// count toward `count` but are not returned.
+priv fn expand_rule(p: Plan, start: DateTime, count: u64, keep: u64, bound: i64, after_key: i64, scan_limit: u64) -> Vec<DateTime> fails { Error } {
+    let out: Vec<DateTime> = []
+    if count == 0 || keep == 0 {
+        return out
+    }
+    let start_key = start.key()
+    let produced: u64 = 0
+    let y = start.year
+    let m = start.month
+    let day = start.days()
+    let t = start_key
+    let last_day = day_number(MAX_YEAR, 12, 31)
+    let scanned: u64 = 0
+    let done = false
+    while !done {
+        scanned += 1
+        if scanned > scan_limit {
+            fail Error { kind: .ScanLimit, message: "scanned $scan_limit periods without reaching a limit; the rule may never match, or needs a closer end date" }
+        }
+        let cands: Vec<DateTime> = []
+        let period_start: i64 = 0
+        if p.freq == .Yearly {
+            if y > MAX_YEAR {
+                break
+            }
+            period_start = day_number(y, 1, 1) * 86400
+            let mo: i64 = 1
+            while mo <= 12 {
+                if p.months.is_empty() || p.months.contains(mo) {
+                    let first = day_number(y, mo, 1)
+                    let n = days_in_month(y, mo)
+                    let i: i64 = 0
+                    while i < n {
+                        if day_matches(p, first + i) {
+                            push_times(p, first + i, mut cands)
+                        }
+                        i += 1
+                    }
+                }
+                mo += 1
+            }
+            y += p.interval
+        } else if p.freq == .Monthly {
+            if y > MAX_YEAR {
+                break
+            }
+            let first = day_number(y, m, 1)
+            period_start = first * 86400
+            let n = days_in_month(y, m)
+            let i: i64 = 0
+            while i < n {
+                if day_matches(p, first + i) {
+                    push_times(p, first + i, mut cands)
+                }
+                i += 1
+            }
+            m += p.interval
+            while m > 12 {
+                m -= 12
+                y += 1
+            }
+        } else if p.freq == .Weekly {
+            if day > last_day {
+                break
+            }
+            period_start = day * 86400
+            let z = day
+            let k: i64 = 0
+            while k < 7 && z <= last_day {
+                if day_matches(p, z) {
+                    push_times(p, z, mut cands)
+                }
+                z += 1
+                k += 1
+                if weekday_of_day_number(z) == p.wkst {
+                    break
+                }
+            }
+            day = day - (weekday_of_day_number(day) - p.wkst + 7) % 7 + p.interval * 7
+        } else if p.freq == .Daily {
+            if day > last_day {
+                break
+            }
+            period_start = day * 86400
+            if day_matches(p, day) {
+                push_times(p, day, mut cands)
+            }
+            day += p.interval
+        } else {
+            if t >= (last_day + 1) * 86400 {
+                break
+            }
+            period_start = t
+            let unit: i64 = if p.freq == .Hourly { 3600 } else if p.freq == .Minutely { 60 } else { 1 }
+            let step = p.interval * unit
+            let z = t / 86400
+            let sod = t % 86400
+            let h = sod / 3600
+            let mi = (sod % 3600) / 60
+            let se = sod % 60
+            let skip_to = t + 1
+            if !day_matches(p, z) {
+                skip_to = (z + 1) * 86400
+            } else if !p.hours.is_empty() && !p.hours.contains(h) {
+                skip_to = (t / 3600 + 1) * 3600
+            } else if p.freq != .Hourly && !p.minutes.is_empty() && !p.minutes.contains(mi) {
+                skip_to = (t / 60 + 1) * 60
+            } else if p.freq == .Secondly && !p.seconds.is_empty() && !p.seconds.contains(se) {
+                skip_to = t + 1
+            } else if p.freq == .Hourly {
+                let date = date_of_day_number(z)
+                for mm in p.minutes {
+                    for ss in p.seconds {
+                        cands.push(DateTime { hour: h, minute: mm, second: ss, has_time: true, ..date })
+                    }
+                }
+            } else if p.freq == .Minutely {
+                let date = date_of_day_number(z)
+                for ss in p.seconds {
+                    cands.push(DateTime { hour: h, minute: mi, second: ss, has_time: true, ..date })
+                }
+            } else {
+                cands.push(DateTime.from_key(t))
+            }
+            t += (skip_to - t + step - 1) / step * step
+        }
+        if period_start > bound {
+            break
+        }
+        let chosen = select_positions(move cands, p.setpos)
+        for c in chosen {
+            let k = c.key()
+            if k < start_key {
+                continue
+            }
+            if k > bound {
+                done = true
+                break
+            }
+            produced += 1
+            if k > after_key {
+                out.push(c)
+                if out.len() > MAX_OCCURRENCES {
+                    fail Error { kind: .TooMany, message: "the rule has more than $MAX_OCCURRENCES occurrences in range; set a smaller count or a closer end date" }
+                }
+            }
+            if produced >= count || out.len() >= keep {
+                done = true
+                break
+            }
+        }
+    }
+    out
+}
+
+priv fn excluded(c: DateTime, exdates: Vec<DateTime>) -> bool {
+    for e in exdates {
+        if e.has_time && e.key() == c.key() {
+            return true
+        }
+        if !e.has_time && e.days() == c.days() {
+            return true
+        }
+    }
+    false
+}
+
+/// Lists the occurrences of `rule` starting at `start` (DTSTART), in order, with EXDATE and
+/// RDATE applied. The start is included only when it matches the rule, as most calendar
+/// libraries do. Fails with `ErrorKind.MissingLimit` when nothing bounds the rule.
+pub fn occurrences(rule: Rule, start: DateTime, opts: Options) -> Vec<DateTime> fails { Error } {
+    start.validate("start")?
+    if rule.count.is_none() && rule.until.is_none() && opts.max.is_none() && opts.end.is_none() {
+        fail Error { kind: .MissingLimit, message: "the rule has no COUNT or UNTIL, so give a maximum count or an end date" }
+    }
+    let max = opts.max ?? MAX_OCCURRENCES
+    if max > MAX_OCCURRENCES {
+        fail Error { kind: .TooMany, message: "a maximum count of $max is more than the limit of $MAX_OCCURRENCES" }
+    }
+    let bound: i64 = std.i64.MAX
+    if rule.until is .Some(u) {
+        bound = limit_key(u)
+    }
+    if opts.end is .Some(e) {
+        e.validate("end")?
+        bound = std.num.min(bound, limit_key(e))
+    }
+    let after_key: i64 = -1
+    if opts.after is .Some(a) {
+        a.validate("after")?
+        after_key = a.key()
+    }
+    for e in opts.exdates {
+        e.validate("EXDATE")?
+    }
+    for r in opts.rdates {
+        r.validate("RDATE")?
+    }
+    let plan = plan_of(rule, start)?
+    let count = if rule.count is .Some(c) { c.to_u64() } else { std.u64.MAX }
+    let keep = max + opts.exdates.len()
+    let found = expand_rule(plan, start, count, keep, bound, after_key, opts.scan_limit)?
+    let start_key = start.key()
+    for r in opts.rdates {
+        let k = r.key()
+        if k >= start_key && k <= bound && k > after_key {
+            found.push(r)
+        }
+    }
+    found.sort_by { a, b => a.key().cmp(b.key()) }
+    let out: Vec<DateTime> = []
+    for c in found {
+        if excluded(c, opts.exdates) {
+            continue
+        }
+        if !out.is_empty() && out[out.len() - 1].key() == c.key() {
+            continue
+        }
+        if out.len() >= max {
+            break
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// Parses `rule` and `start` and lists the occurrences: the one-call form of `parse`,
+/// `parse_date_time` and `occurrences`.
+pub fn expand(rule: str, start: str, opts: Options) -> Vec<DateTime> fails { Error } {
+    let r = parse(rule)?
+    let s = parse_date_time(start, "start")?
+    if s.utc {
+        fail Error { kind: .Unsupported, message: "start: time zones (including Z) are not supported in v1; give a local date or date-time" }
+    }
+    occurrences(r, s.value, opts)?
+}
