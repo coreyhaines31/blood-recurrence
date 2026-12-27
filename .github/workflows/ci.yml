@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Clang
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Install the pinned Blood toolchain
+        run: |
+          ver=$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' workspace.blood 2>/dev/null || true)
+          if [ -z "$ver" ]; then
+            ver=$(sed -n 's/.*toolchain: *"\([^"]*\)".*/\1/p' package.blood)
+          fi
+          test -n "$ver"
+          echo "Blood $ver"
+          curl -fsSLO "https://raw.githubusercontent.com/anomalyco/blood/v$ver/tools/install/install.sh"
+          sh install.sh --version "$ver"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check
+
+      - name: Test
+        run: blood test
+
+      - name: Build
+        run: blood build recurrence_cli.main -o recur
+
+      - name: CLI smoke test
+        run: |
+          set -eu
+          ./recur --help > /dev/null
+          got=$(./recur "FREQ=WEEKLY;INTERVAL=2;BYDAY=TU" --start 2026-01-06 --count 5 | tr '\n' ' ')
+          test "$got" = "2026-01-06 2026-01-20 2026-02-03 2026-02-17 2026-03-03 "
+          ./recur "FREQ=MONTHLY;BYDAY=-1FR" --start 2026-01-01 --until 2026-12-31 --json | grep -q '"count":12'
+          if ./recur "FREQ=WEEKLY" --start 2026-01-06 2> /dev/null; then
+            echo "a rule with no limit should exit non-zero" >&2
+            exit 1
+          fi
